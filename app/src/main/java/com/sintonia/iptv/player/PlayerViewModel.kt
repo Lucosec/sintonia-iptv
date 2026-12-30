@@ -2,7 +2,6 @@ package com.sintonia.iptv.player
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.sintonia.iptv.data.local.CategoryEntity
 import com.sintonia.iptv.data.local.ChannelEntity
 import com.sintonia.iptv.data.local.ContentType
 import com.sintonia.iptv.data.local.EpisodeEntity
@@ -40,12 +39,6 @@ enum class AspectMode(val label: String) {
     ZOOM("Zoom")
 }
 
-object DrawerSpecialFilter {
-    const val ALL = "__ALL__"
-    const val FAVORITES = "__FAVORITES__"
-    const val RECENTS = "__RECENTS__"
-}
-
 data class PlayerUiState(
     val stream: PlayableStream? = null,
     val isLoading: Boolean = true,
@@ -55,11 +48,8 @@ data class PlayerUiState(
     val retryNonce: Int = 0,
     val bufferProfile: BufferProfile = BufferProfile.BALANCED,
     val activeStreamFormat: String = "ts",
-    val liveCategories: List<CategoryEntity> = emptyList(),
     val channels: List<ChannelEntity> = emptyList(),
     val favoriteChannelIds: Set<Long> = emptySet(),
-    val recentChannelIds: List<Long> = emptyList(),
-    val currentPrograms: Map<String, ProgramEntity> = emptyMap(),
     val currentChannel: ChannelEntity? = null,
     val channelVariants: List<ChannelVariant> = emptyList(),
     val previousChannelId: Long? = null,
@@ -85,8 +75,12 @@ class PlayerViewModel @Inject constructor(
     private val syncRepository: SyncRepository,
     private val preferences: AppPreferences,
     private val parentalLockManager: ParentalLockManager,
+    private val zapPlaylist: ZapPlaylist,
     val playerFactory: PlayerFactory
 ) : ViewModel() {
+
+    /** The list this player was opened from; empty means every channel. */
+    private var zapIds: List<Long> = zapPlaylist.take()
 
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
@@ -125,16 +119,12 @@ class PlayerViewModel @Inject constructor(
     private var hasTriedFormatFallback = false
     private val failedVariantIds = mutableSetOf<Long>()
 
-    // Cached live directory so channel zapping (CH+/CH-, drawer, digits) NEVER reloads 10k channels from SQLite!
+    // Cached live directory so channel zapping (CH+/CH-, digits) NEVER reloads 10k channels from SQLite!
     private var cachedLiveKey: Pair<Long, Long>? = null
     private var cachedLiveChannels: List<ChannelEntity> = emptyList()
     private var cachedLiveChannelsById: Map<Long, ChannelEntity> = emptyMap()
     private var cachedLiveChannelsByCategory: Map<String, List<ChannelEntity>> = emptyMap()
-    private var cachedLiveCategories: List<CategoryEntity> = emptyList()
     private var cachedFavoriteIds: Set<Long> = emptySet()
-    private var cachedRecentIds: List<Long> = emptyList()
-    private var cachedPrograms: Map<String, ProgramEntity> = emptyMap()
-    private var cachedProgramsAtMs: Long = 0L
 
     fun loadTarget(
         contentType: String,
@@ -182,87 +172,14 @@ class PlayerViewModel @Inject constructor(
 
             when (contentType) {
                 ContentType.LIVE -> {
-                    val liveBundle = withContext(Dispatchers.IO) {
-                        val cacheKey = provider.id to profileId
-                        val nowMs = System.currentTimeMillis()
-                        val useCache = cachedLiveKey == cacheKey && cachedLiveChannels.isNotEmpty()
-
-                        val visibleChannels: List<ChannelEntity>
-                        val categories: List<CategoryEntity>
-                        val favIds: Set<Long>
-                        val recentIds: List<Long>
-                        val programsMap: Map<String, ProgramEntity>
-
-                        if (useCache) {
-                            visibleChannels = cachedLiveChannels
-                            categories = cachedLiveCategories
-                            favIds = cachedFavoriteIds
-                            recentIds = cachedRecentIds
-                            programsMap = if (nowMs - cachedProgramsAtMs < 60_000L) {
-                                cachedPrograms
-                            } else {
-                                epgRepository.observeCurrentProgramsMap(
-                                    providerId = provider.id,
-                                    nowEpochMs = nowMs,
-                                    epgOffsetHours = settings.epgOffsetHours
-                                ).first().also {
-                                    cachedPrograms = it
-                                    cachedProgramsAtMs = nowMs
-                                }
-                            }
-                        } else {
-                            val hiddenCats = curationRepository.observeHiddenCategoryIds(provider.id, profileId, ContentType.LIVE).first()
-                            val allChannels = catalogRepository.getChannels(provider.id)
-                            visibleChannels = allChannels.filter { it.categoryId !in hiddenCats }
-                            categories = curationRepository.observeVisibleCategories(provider.id, profileId, ContentType.LIVE).first()
-                            favIds = userStateRepository.observeFavorites(provider.id, profileId).first()
-                                .filter { it.contentType == ContentType.LIVE }
-                                .map { it.contentId }
-                                .toSet()
-                            recentIds = userStateRepository.observeHistory(provider.id, profileId).first()
-                                .filter { it.contentType == ContentType.LIVE && it.contentId !in favIds }
-                                .map { it.contentId }
-                                .distinct()
-                                .take(30)
-                            programsMap = epgRepository.observeCurrentProgramsMap(
-                                providerId = provider.id,
-                                nowEpochMs = nowMs,
-                                epgOffsetHours = settings.epgOffsetHours
-                            ).first()
-
-                            cachedLiveKey = cacheKey
-                            cachedLiveChannels = visibleChannels
-                            cachedLiveChannelsById = visibleChannels.associateBy { it.streamId }
-                            cachedLiveChannelsByCategory = visibleChannels.groupBy { it.categoryId }
-                            cachedLiveCategories = categories
-                            cachedFavoriteIds = favIds
-                            cachedRecentIds = recentIds
-                            cachedPrograms = programsMap
-                            cachedProgramsAtMs = nowMs
-                        }
-
-                        val channel = cachedLiveChannelsById[contentId]
-                            ?: catalogRepository.getChannel(provider.id, contentId)
-                            ?: return@withContext null
-
-                        val sameCat = if (channel.categoryId.isNotBlank()) {
-                            cachedLiveChannelsByCategory[channel.categoryId].orEmpty()
-                        } else visibleChannels
-                        val variants = ChannelVariantGrouper.findGroupForChannel(sameCat, channel.streamId)?.variants.orEmpty()
-                        LiveLoadBundle(channel, visibleChannels, categories, favIds, recentIds, programsMap, variants)
-                    }
-                    if (liveBundle == null) {
+                    val cacheKey = provider.id to profileId
+                    val cached = if (cachedLiveKey == cacheKey) cachedLiveChannelsById[contentId] else null
+                    val channel = cached ?: catalogRepository.getChannel(provider.id, contentId)
+                    if (channel == null) {
                         _uiState.update { it.copy(isLoading = false, errorMessage = "Canal não encontrado.") }
                         return@launch
                     }
-                    val channel = liveBundle.channel
                     if (requiresPin(provider.id, profileId, ContentType.LIVE, channel.categoryId, channel.streamId)) return@launch
-                    val channels = liveBundle.channels
-                    val categories = liveBundle.categories
-                    val favIds = liveBundle.favIds
-                    val recentIds = liveBundle.recentIds
-                    val programsMap = liveBundle.programsMap
-                    val variants = liveBundle.variants
                     val prevLast = settings.lastChannelId
                     val previousId = if (prevLast != null && prevLast != channel.streamId) prevLast else _uiState.value.previousChannelId
                     preferences.setLastChannelId(channel.streamId)
@@ -279,23 +196,24 @@ class PlayerViewModel @Inject constructor(
                     } else {
                         catalogRepository.buildLiveStream(provider, channel, formatOverride = activeFormat)
                     }
-                    val fav = channel.streamId in favIds
+                    val isFavorite = userStateRepository
+                        .observeIsFavorite(provider.id, ContentType.LIVE, channel.streamId, profileId)
+                        .first()
                     val canTimeshift = provider.type == ProviderType.XTREAM && channel.hasCatchup
+                    // Start the video first: the channel list behind zapping can be
+                    // thousands of rows and is only read after the player already has its stream.
                     _uiState.update {
                         it.copy(
                             stream = stream,
                             isLoading = false,
-                            liveCategories = categories,
-                            channels = channels,
-                            favoriteChannelIds = favIds,
-                            recentChannelIds = recentIds,
-                            currentPrograms = programsMap,
                             currentChannel = channel,
                             nowProgram = null,
                             nextProgram = null,
-                            channelVariants = variants,
+                            channelVariants = if (it.channelVariants.any { v -> v.channel.streamId == channel.streamId }) {
+                                it.channelVariants
+                            } else emptyList(),
                             previousChannelId = previousId,
-                            isFavorite = fav,
+                            isFavorite = isFavorite,
                             nextEpisode = null,
                             canTimeshift = canTimeshift,
                             isInTimeshift = isCatchupMode,
@@ -303,6 +221,21 @@ class PlayerViewModel @Inject constructor(
                         )
                     }
                     loadChannelEpg(provider, channel)
+
+                    val directory = loadLiveDirectory(provider, profileId)
+                    val variants = withContext(Dispatchers.Default) {
+                        val sameCat = if (channel.categoryId.isNotBlank()) {
+                            cachedLiveChannelsByCategory[channel.categoryId].orEmpty()
+                        } else directory.channels
+                        ChannelVariantGrouper.findGroupForChannel(sameCat, channel.streamId)?.variants.orEmpty()
+                    }
+                    _uiState.update {
+                        it.copy(
+                            channels = directory.channels,
+                            favoriteChannelIds = directory.favIds,
+                            channelVariants = variants
+                        )
+                    }
                 }
 
                 ContentType.MOVIE -> {
@@ -367,6 +300,27 @@ class PlayerViewModel @Inject constructor(
             }
         }
     }
+
+    /** Read once per provider and profile, then reused by every zap. */
+    private suspend fun loadLiveDirectory(provider: ProviderEntity, profileId: Long): LiveDirectory =
+        withContext(Dispatchers.IO) {
+            val cacheKey = provider.id to profileId
+            if (cachedLiveKey != cacheKey || cachedLiveChannels.isEmpty()) {
+                val hiddenCats = curationRepository.observeHiddenCategoryIds(provider.id, profileId, ContentType.LIVE).first()
+                val visibleChannels = catalogRepository.getChannels(provider.id).filter { it.categoryId !in hiddenCats }
+                val favIds = userStateRepository.observeFavorites(provider.id, profileId).first()
+                    .filter { it.contentType == ContentType.LIVE }
+                    .map { it.contentId }
+                    .toSet()
+
+                cachedLiveKey = cacheKey
+                cachedLiveChannels = visibleChannels
+                cachedLiveChannelsById = visibleChannels.associateBy { it.streamId }
+                cachedLiveChannelsByCategory = visibleChannels.groupBy { it.categoryId }
+                cachedFavoriteIds = favIds
+            }
+            LiveDirectory(channels = cachedLiveChannels, favIds = cachedFavoriteIds)
+        }
 
     private suspend fun buildAlternative(provider: ProviderEntity, channel: ChannelEntity): PlayableStream? {
         val profileId = preferences.settings.first().activeProfileId
@@ -644,10 +598,21 @@ class PlayerViewModel @Inject constructor(
         val channels = state.channels
         val current = state.currentChannel ?: return
         if (channels.size <= 1) return
-        val idx = channels.indexOfFirst { it.streamId == current.streamId }
-        if (idx < 0) return
-        val nextIdx = (idx + delta + channels.size) % channels.size
-        selectChannel(channels[nextIdx])
+        // Stay inside the list the player was opened from, unless it no longer holds this channel
+        val listed = zapIds.filter { it in cachedLiveChannelsById }
+        val targetId = ZapPlaylist.step(
+            list = listed,
+            currentId = current.streamId,
+            groupIds = state.channelVariants.map { it.channel.streamId },
+            delta = delta
+        )
+        val target = if (targetId != null) {
+            cachedLiveChannelsById[targetId]
+        } else {
+            val idx = channels.indexOfFirst { it.streamId == current.streamId }
+            if (idx < 0) null else channels[Math.floorMod(idx + delta, channels.size)]
+        }
+        selectChannel(target ?: return)
     }
 
     fun switchToLastChannel() {
@@ -661,6 +626,27 @@ class PlayerViewModel @Inject constructor(
         if (current?.streamId == channel.streamId && !_uiState.value.isInTimeshift) return
         _uiState.update { it.copy(previousChannelId = current?.streamId) }
         loadTarget(ContentType.LIVE, channel.streamId)
+    }
+
+    /** A channel picked in the guide: zapping now stays in the list shown there. */
+    fun selectFromGuide(channelId: Long) {
+        zapIds = zapPlaylist.take()
+        val current = _uiState.value.currentChannel
+        if (current?.streamId == channelId && !_uiState.value.isInTimeshift) return
+        _uiState.update { it.copy(previousChannelId = current?.streamId) }
+        loadTarget(ContentType.LIVE, channelId)
+    }
+
+    /** A program picked in the guide to be replayed from its start. */
+    fun replayFromGuide(channelId: Long, startMs: Long, durationMin: Int, title: String) {
+        zapIds = zapPlaylist.take()
+        loadTarget(
+            contentType = ContentType.LIVE,
+            contentId = channelId,
+            catchupStartMs = startMs,
+            catchupDurationMin = durationMin,
+            catchupTitle = title
+        )
     }
 
     fun onNumberDigit(digit: Int) {
@@ -755,13 +741,8 @@ class PlayerViewModel @Inject constructor(
         return if (ratio in 0.03f..0.92f) positionMs else 0L
     }
 
-    private data class LiveLoadBundle(
-        val channel: ChannelEntity,
+    private data class LiveDirectory(
         val channels: List<ChannelEntity>,
-        val categories: List<CategoryEntity>,
-        val favIds: Set<Long>,
-        val recentIds: List<Long>,
-        val programsMap: Map<String, ProgramEntity>,
-        val variants: List<ChannelVariant>
+        val favIds: Set<Long>
     )
 }

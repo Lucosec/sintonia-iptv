@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -32,7 +33,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.rounded.Bookmark
-import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Movie
@@ -59,6 +59,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -77,7 +78,7 @@ import com.sintonia.iptv.ui.theme.LocalLowPerfDevice
 import com.sintonia.iptv.ui.theme.SintoniaColors
 import kotlinx.coroutines.flow.StateFlow
 
-internal val TV_SIDEBAR_COLLAPSED_WIDTH = 54.dp
+internal val TV_SIDEBAR_COLLAPSED_WIDTH = 64.dp
 internal val TV_SIDEBAR_EXPANDED_WIDTH = 236.dp
 internal val TV_SIDEBAR_START_INSET = 10.dp
 internal val TV_CONTENT_START_PADDING = 68.dp
@@ -113,7 +114,6 @@ internal val TvSidebarDestinations = listOf(
     TopDestination.SEARCH,
     TopDestination.HOME,
     TopDestination.LIVE,
-    TopDestination.EPG,
     TopDestination.MOVIES,
     TopDestination.SERIES,
     TopDestination.FAVORITES,
@@ -124,7 +124,6 @@ private fun TopDestination.tvSidebarLabel(): String = when (this) {
     TopDestination.SEARCH -> "Pesquisar"
     TopDestination.HOME -> "Início"
     TopDestination.LIVE -> "TV"
-    TopDestination.EPG -> "Guia"
     TopDestination.MOVIES -> "Filmes"
     TopDestination.SERIES -> "Séries"
     TopDestination.FAVORITES -> "Minha lista"
@@ -135,7 +134,6 @@ private fun TopDestination.tvSidebarIcon(highlighted: Boolean): ImageVector = wh
     TopDestination.SEARCH -> Icons.Rounded.Search
     TopDestination.HOME -> Icons.Rounded.Home
     TopDestination.LIVE -> Icons.Rounded.LiveTv
-    TopDestination.EPG -> Icons.Rounded.CalendarMonth
     TopDestination.MOVIES -> Icons.Rounded.Movie
     TopDestination.SERIES -> Icons.Rounded.VideoLibrary
     TopDestination.FAVORITES -> if (highlighted) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder
@@ -143,9 +141,9 @@ private fun TopDestination.tvSidebarIcon(highlighted: Boolean): ImageVector = wh
 }
 
 /**
- * Floating rounded OLED sidebar for Android TV:
- * - Minimized (unfocused): compact floating icon dock on the left so navigation is always discoverable.
- * - Expanded (focused): floats smoothly over content with neutral charcoal glass and crisp white focus pills.
+ * OLED sidebar for Android TV:
+ * - Minimized (unfocused): icon rail attached to the left edge, from top to bottom.
+ * - Expanded (focused): floats as a rounded card over content, only while it is being used.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -174,7 +172,7 @@ internal fun TvFloatingSidebarOverlay(
         ).value
     }
     val showLabels = expanded && (lowPerf || cardWidth >= 132.dp)
-    val cardShape = RoundedCornerShape(if (expanded) 20.dp else 18.dp)
+    val cardShape = if (expanded) RoundedCornerShape(20.dp) else RectangleShape
 
     Box(modifier = modifier.fillMaxSize()) {
         // Subtle dark scrim only while expanded so content remains visible behind the floating card
@@ -202,20 +200,21 @@ internal fun TvFloatingSidebarOverlay(
             )
         }
 
-        // Persistent floating rounded card: minimized icon dock when unfocused, full card when focused
+        // Persistent: edge-to-edge icon rail when unfocused, floating card when focused
         Surface(
             shape = cardShape,
             color = Color.Transparent,
-            border = BorderStroke(
-                width = 1.dp,
-                color = if (expanded) TvSidebarPalette.CardBorderExpanded else TvSidebarPalette.CardBorderCollapsed
-            ),
+            border = if (expanded) BorderStroke(1.dp, TvSidebarPalette.CardBorderExpanded) else null,
             shadowElevation = if (expanded && !lowPerf) 18.dp else 0.dp,
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .padding(start = TV_SIDEBAR_START_INSET, top = 16.dp, bottom = 16.dp)
+                .then(
+                    if (expanded) {
+                        Modifier.padding(start = TV_SIDEBAR_START_INSET, top = 16.dp, bottom = 16.dp)
+                    } else Modifier
+                )
                 .width(cardWidth)
-                .wrapContentHeight()
+                .then(if (expanded) Modifier.wrapContentHeight() else Modifier.fillMaxHeight())
                 .onFocusChanged { focusState ->
                     onExpandedChanged(focusState.hasFocus)
                 }
@@ -233,41 +232,76 @@ internal fun TvFloatingSidebarOverlay(
                 Modifier.background(TvSidebarPalette.CardCollapsedBg)
             }
 
-            Column(
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-                modifier = bgModifier
-                    .verticalScroll(rememberScrollState())
-                    .padding(
-                        horizontal = if (expanded) 10.dp else 7.dp,
-                        vertical = 12.dp
-                    )
-            ) {
-                TvSidebarBrandHeader(
-                    showFullBrand = showLabels,
+            // Items stay centred, so they do not move when the rail turns into the card
+            Box(contentAlignment = Alignment.Center, modifier = bgModifier) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(30.dp)
-                        .padding(bottom = 4.dp)
-                )
+                        .verticalScroll(rememberScrollState())
+                        .padding(
+                            horizontal = if (expanded) 10.dp else 7.dp,
+                            vertical = 12.dp
+                        )
+                ) {
+                    TvSidebarBrandHeader(
+                        showFullBrand = showLabels,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(30.dp)
+                            .padding(bottom = 4.dp)
+                    )
 
-                TvSidebarDestinations.forEachIndexed { index, dest ->
-                    val selected = currentRoute == dest.route
-                    val isFirst = index == 0
-                    val requester = itemRequesters.getValue(dest)
+                    TvSidebarDestinations.forEachIndexed { index, dest ->
+                        val selected = currentRoute == dest.route
+                        val isFirst = index == 0
+                        val requester = itemRequesters.getValue(dest)
+                        FloatingSidebarItem(
+                            icon = dest.tvSidebarIcon(highlighted = selected),
+                            focusedIcon = dest.tvSidebarIcon(highlighted = true),
+                            label = dest.tvSidebarLabel(),
+                            selected = selected,
+                            expanded = expanded,
+                            showLabel = showLabels,
+                            height = 36.dp,
+                            iconSize = 20.dp,
+                            modifier = Modifier
+                                .focusRequester(requester)
+                                .focusProperties {
+                                    left = FocusRequester.Cancel
+                                    if (isFirst) up = FocusRequester.Cancel
+                                }
+                                .onPreviewKeyEvent { keyEvent ->
+                                    if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionRight) {
+                                        onDismiss()
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
+                            onClick = { onSelectDestination(dest) }
+                        )
+                    }
+
+                    HorizontalDivider(
+                        color = TvSidebarPalette.Divider,
+                        modifier = Modifier.padding(
+                            horizontal = if (expanded) 8.dp else 4.dp,
+                            vertical = 4.dp
+                        )
+                    )
+
                     FloatingSidebarItem(
-                        icon = dest.tvSidebarIcon(highlighted = selected),
-                        focusedIcon = dest.tvSidebarIcon(highlighted = true),
-                        label = dest.tvSidebarLabel(),
-                        selected = selected,
+                        icon = Icons.Rounded.Person,
+                        focusedIcon = Icons.Rounded.Person,
+                        label = activeProfileName,
+                        selected = false,
                         expanded = expanded,
                         showLabel = showLabels,
-                        height = 36.dp,
-                        iconSize = 20.dp,
+                        height = 34.dp,
+                        iconSize = 18.dp,
                         modifier = Modifier
-                            .focusRequester(requester)
                             .focusProperties {
                                 left = FocusRequester.Cancel
-                                if (isFirst) up = FocusRequester.Cancel
                             }
                             .onPreviewKeyEvent { keyEvent ->
                                 if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionRight) {
@@ -277,49 +311,26 @@ internal fun TvFloatingSidebarOverlay(
                                     false
                                 }
                             },
-                        onClick = { onSelectDestination(dest) }
+                        onClick = onOpenProfiles
+                    )
+
+                    IsolatedFloatingSyncItem(
+                        syncStatusFlow = syncStatusFlow,
+                        expanded = expanded,
+                        showLabel = showLabels,
+                        onTriggerSync = onTriggerSync,
+                        onDismiss = onDismiss
                     )
                 }
-
-                HorizontalDivider(
-                    color = TvSidebarPalette.Divider,
-                    modifier = Modifier.padding(
-                        horizontal = if (expanded) 8.dp else 4.dp,
-                        vertical = 4.dp
+                if (!expanded) {
+                    Box(
+                        Modifier
+                            .align(Alignment.CenterEnd)
+                            .width(1.dp)
+                            .fillMaxHeight()
+                            .background(TvSidebarPalette.CardBorderCollapsed)
                     )
-                )
-
-                FloatingSidebarItem(
-                    icon = Icons.Rounded.Person,
-                    focusedIcon = Icons.Rounded.Person,
-                    label = activeProfileName,
-                    selected = false,
-                    expanded = expanded,
-                    showLabel = showLabels,
-                    height = 34.dp,
-                    iconSize = 18.dp,
-                    modifier = Modifier
-                        .focusProperties {
-                            left = FocusRequester.Cancel
-                        }
-                        .onPreviewKeyEvent { keyEvent ->
-                            if (keyEvent.type == KeyEventType.KeyDown && keyEvent.key == Key.DirectionRight) {
-                                onDismiss()
-                                true
-                            } else {
-                                false
-                            }
-                        },
-                    onClick = onOpenProfiles
-                )
-
-                IsolatedFloatingSyncItem(
-                    syncStatusFlow = syncStatusFlow,
-                    expanded = expanded,
-                    showLabel = showLabels,
-                    onTriggerSync = onTriggerSync,
-                    onDismiss = onDismiss
-                )
+                }
             }
         }
     }

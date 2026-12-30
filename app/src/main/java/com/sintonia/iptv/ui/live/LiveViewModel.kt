@@ -5,39 +5,43 @@ import androidx.lifecycle.viewModelScope
 import com.sintonia.iptv.data.local.CategoryEntity
 import com.sintonia.iptv.data.local.ChannelEntity
 import com.sintonia.iptv.data.local.ContentType
+import com.sintonia.iptv.data.local.EpgReminderEntity
 import com.sintonia.iptv.data.local.ProgramEntity
 import com.sintonia.iptv.data.prefs.AppPreferences
 import com.sintonia.iptv.data.repository.CatalogRepository
 import com.sintonia.iptv.data.repository.CurationRepository
 import com.sintonia.iptv.data.repository.EpgRepository
-import com.sintonia.iptv.data.repository.PlayableStream
 import com.sintonia.iptv.data.repository.ProfileRepository
 import com.sintonia.iptv.data.repository.ProviderRepository
 import com.sintonia.iptv.data.repository.UserStateRepository
 import com.sintonia.iptv.domain.catalog.ChannelVariantGrouper
 import com.sintonia.iptv.domain.catalog.GroupedChannel
 import com.sintonia.iptv.domain.security.ParentalLockManager
-import com.sintonia.iptv.player.PlayerFactory
+import com.sintonia.iptv.player.ZapPlaylist
 import com.sintonia.iptv.sync.CatalogSyncCoordinator
+import com.sintonia.iptv.sync.EpgReminderScheduler
 import com.sintonia.iptv.sync.gateDuringSync
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.FlowPreview
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -55,19 +59,13 @@ data class LiveUiState(
     val lockedChannelIds: Set<Long> = emptySet(),
     val selectedCategoryId: String? = null,
     val groupedChannels: List<GroupedChannel> = emptyList(),
-    val currentPrograms: Map<String, ProgramEntity> = emptyMap(),
     val favoriteIds: Set<Long> = emptySet(),
-    val previewEnabled: Boolean = true,
-    val focusedGroup: GroupedChannel? = null,
-    val previewStream: PlayableStream? = null,
     val hasParentalPin: Boolean = false,
     val isSessionUnlocked: Boolean = false,
-    val mappingChannel: ChannelEntity? = null,
-    val availableEpgIds: List<String> = emptyList(),
     val isLoading: Boolean = true
 )
 
-@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
+@OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class LiveViewModel @Inject constructor(
     private val providerRepository: ProviderRepository,
@@ -79,23 +77,58 @@ class LiveViewModel @Inject constructor(
     private val parentalLockManager: ParentalLockManager,
     private val preferences: AppPreferences,
     private val syncCoordinator: CatalogSyncCoordinator,
-    val playerFactory: PlayerFactory
+    private val reminderScheduler: EpgReminderScheduler,
+    private val zapPlaylist: ZapPlaylist
 ) : ViewModel() {
 
     private val selectedCategory = MutableStateFlow<String?>(null)
     private val _uiState = MutableStateFlow(LiveUiState())
     val uiState: StateFlow<LiveUiState> = _uiState.asStateFlow()
 
-    // Isolated focus & preview flows so D-pad channel scrolling NEVER recomposes the channel list or sidebar!
-    private val _focusedGroup = MutableStateFlow<GroupedChannel?>(null)
-    val focusedGroup: StateFlow<GroupedChannel?> = _focusedGroup.asStateFlow()
+    val guides = ChannelGuideCache(viewModelScope) { epgId, limit ->
+        val provider = providerRepository.getActiveProvider()
+        if (provider == null) emptyList() else epgRepository.getUpcomingForChannel(
+            providerId = provider.id,
+            epgId = epgId,
+            epgOffsetHours = preferences.settings.first().epgOffsetHours,
+            limit = limit
+        )
+    }
 
-    private val _previewStream = MutableStateFlow<PlayableStream?>(null)
-    val previewStream: StateFlow<PlayableStream?> = _previewStream.asStateFlow()
+    /** Every reminder still to come. */
+    val reminders: StateFlow<List<EpgReminderEntity>> = preferences.settings
+        .map { it.activeProviderId }
+        .distinctUntilChanged()
+        .flatMapLatest {
+            val provider = providerRepository.getActiveProvider()
+            if (provider == null) flowOf(emptyList())
+            else reminderScheduler.observeUpcoming(provider.id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
-    private var previewDebounceJob: Job? = null
+    /** (channel stream id, program start) of every reminder still to come. */
+    val reminderKeys: StateFlow<Set<Pair<Long, Long>>> = reminders
+        .map { list -> list.map { it.channelStreamId to it.startEpochMs }.toSet() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptySet())
+
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val messages: SharedFlow<String> = _messages.asSharedFlow()
 
     init {
+        viewModelScope.launch {
+            preferences.settings
+                .map { it.activeProviderId to it.epgOffsetHours }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { guides.clear() }
+        }
+        viewModelScope.launch {
+            var syncing = false
+            syncCoordinator.isEpgSyncing.collect { now ->
+                if (syncing && !now) guides.invalidate()
+                syncing = now
+            }
+        }
         viewModelScope.launch {
             combine(
                 preferences.settings,
@@ -140,18 +173,10 @@ class LiveViewModel @Inject constructor(
                                         .gateDuringSync(syncCoordinator.isCatalogSyncing)
                                 }
                             },
-                            epgRepository.observeCurrentProgramsMap(
-                                providerId = provider.id,
-                                nowEpochMs = System.currentTimeMillis(),
-                                epgOffsetHours = settings.epgOffsetHours
-                            )
-                                .gateDuringSync(syncCoordinator.isEpgSyncing)
-                                .debounce(250L)
-                                .distinctUntilChanged(),
                             userStateRepository.observeFavorites(provider.id, profileId),
                             userStateRepository.observeHistory(provider.id, profileId)
-                        ) { channels, progs, favs, history ->
-                            ContentSnapshot(channels, progs, favs, history)
+                        ) { channels, favs, history ->
+                            ContentSnapshot(channels, favs, history)
                         }
 
                         combine(curationFlow, contentFlow) { curation, content ->
@@ -199,10 +224,6 @@ class LiveViewModel @Inject constructor(
                                 enabled = settings.groupDuplicateChannels && selCat != LiveSpecialCategory.HISTORY
                             )
                             val totalCount = visibleCats.sumOf { curation.counts[it.categoryId] ?: 0 }
-                            val prevFocused = _focusedGroup.value
-                            val resolvedFocused = grouped.firstOrNull { it.canonicalKey == prevFocused?.canonicalKey }
-                                ?: grouped.firstOrNull()
-                            _focusedGroup.value = resolvedFocused
 
                             _uiState.value.copy(
                                 categories = visibleCats,
@@ -213,9 +234,7 @@ class LiveViewModel @Inject constructor(
                                 lockedChannelIds = curation.lockedChannelIds,
                                 selectedCategoryId = selCat,
                                 groupedChannels = grouped,
-                                currentPrograms = content.programs,
                                 favoriteIds = favIds,
-                                previewEnabled = settings.livePreviewEnabled,
                                 hasParentalPin = settings.parentalPinHash.isNotBlank(),
                                 isSessionUnlocked = isUnlocked,
                                 isLoading = false
@@ -224,16 +243,44 @@ class LiveViewModel @Inject constructor(
                     }
                 }.collect { state ->
                     _uiState.value = state
-                    val focused = _focusedGroup.value?.primary
-                    if (!state.previewEnabled || (focused != null && isChannelLocked(focused))) stopPreview()
                 }
         }
     }
 
     fun selectCategory(categoryId: String?) {
-        previewDebounceJob?.cancel()
-        _previewStream.value = null
         selectedCategory.value = categoryId
+    }
+
+    /** The category last asked for, which [uiState] may still be loading. */
+    val requestedCategory: String? get() = selectedCategory.value
+
+    private var guideOpened = false
+
+    /** The first time the player opens the guide it starts on the playing channel's category. */
+    fun openGuide(categoryId: String?) {
+        if (guideOpened) return
+        guideOpened = true
+        selectCategory(categoryId)
+    }
+
+    fun cancelReminder(reminderId: Long) {
+        viewModelScope.launch { reminderScheduler.cancelReminder(reminderId) }
+    }
+
+    /** What already aired on a catch-up channel and can still be replayed, newest first. */
+    suspend fun pastPrograms(channel: ChannelEntity): List<ProgramEntity> {
+        val provider = providerRepository.getActiveProvider() ?: return emptyList()
+        val now = System.currentTimeMillis()
+        val from = now - channel.catchupDays.coerceAtLeast(1) * 24L * 3_600_000L
+        return epgRepository.getProgramsInRange(
+            providerId = provider.id,
+            epgIds = listOf(channel.epgChannelId),
+            fromEpochMs = from,
+            toEpochMs = now,
+            epgOffsetHours = preferences.settings.first().epgOffsetHours
+        )[channel.epgChannelId].orEmpty()
+            .filter { it.endEpochMs <= now && it.startEpochMs >= from }
+            .sortedByDescending { it.startEpochMs }
     }
 
     fun isChannelLocked(channel: ChannelEntity): Boolean {
@@ -251,34 +298,30 @@ class LiveViewModel @Inject constructor(
 
     suspend fun verifyPin(pin: String): Boolean = parentalLockManager.verifyAndUnlock(pin)
 
-    fun onFocusChannel(group: GroupedChannel, allowAutoPreview: Boolean) {
-        val channel = group.primary
-        if (_focusedGroup.value?.canonicalKey != group.canonicalKey) {
-            _focusedGroup.value = group
-        }
-
-        if (!allowAutoPreview || !_uiState.value.previewEnabled || isChannelLocked(channel)) {
-            stopPreview()
-            return
-        }
-        previewDebounceJob?.cancel()
-        if (_previewStream.value?.contentId == channel.streamId) return
-        _previewStream.value = null
-
-        // 700ms debounce prevents rapid ExoPlayer/MediaCodec churn on TV devices during D-pad scrolling
-        previewDebounceJob = viewModelScope.launch {
-            delay(700L)
-            val provider = providerRepository.getActiveProvider() ?: return@launch
-            if (channel.providerId != provider.id || isChannelLocked(channel)) return@launch
-            val stream = catalogRepository.buildLiveStream(provider, channel)
-            if (stream.url.isBlank() || isChannelLocked(channel)) return@launch
-            _previewStream.value = stream
-        }
+    /** Call right before opening the player, so zapping stays in the list on screen. */
+    fun prepareZapList() {
+        zapPlaylist.set(_uiState.value.groupedChannels.map { it.primary.streamId })
     }
 
-    fun stopPreview() {
-        previewDebounceJob?.cancel()
-        _previewStream.value = null
+    fun toggleReminder(channel: ChannelEntity, program: ProgramEntity) {
+        viewModelScope.launch {
+            val provider = providerRepository.getActiveProvider() ?: return@launch
+            val alreadyHad = channel.streamId to program.startEpochMs in reminderKeys.value
+            val added = reminderScheduler.toggleReminder(
+                providerId = provider.id,
+                channelId = channel.streamId,
+                channelName = channel.name,
+                programTitle = program.title,
+                startEpochMs = program.startEpochMs
+            )
+            _messages.tryEmit(
+                when {
+                    added -> "Lembrete agendado para 2 min antes do início."
+                    alreadyHad -> "Lembrete cancelado."
+                    else -> "Este programa já começou ou começa em menos de 2 minutos."
+                }
+            )
+        }
     }
 
     fun toggleFavorite(channelId: Long) {
@@ -297,26 +340,6 @@ class LiveViewModel @Inject constructor(
         }
     }
 
-    fun openManualEpgMapper(channel: ChannelEntity) {
-        viewModelScope.launch {
-            val provider = providerRepository.getActiveProvider() ?: return@launch
-            val ids = curationRepository.getAvailableEpgChannelIds(provider.id)
-            _uiState.update { it.copy(mappingChannel = channel, availableEpgIds = ids) }
-        }
-    }
-
-    fun dismissManualEpgMapper() {
-        _uiState.update { it.copy(mappingChannel = null) }
-    }
-
-    fun assignManualEpg(channel: ChannelEntity, epgChannelId: String) {
-        viewModelScope.launch {
-            val provider = providerRepository.getActiveProvider() ?: return@launch
-            curationRepository.assignManualEpg(provider.id, channel.streamId, epgChannelId)
-            _uiState.update { it.copy(mappingChannel = null) }
-        }
-    }
-
     private data class CurationSnapshot(
         val categories: List<CategoryEntity>,
         val hiddenCategoryIds: Set<String>,
@@ -327,7 +350,6 @@ class LiveViewModel @Inject constructor(
 
     private data class ContentSnapshot(
         val channels: List<ChannelEntity>,
-        val programs: Map<String, ProgramEntity>,
         val favorites: List<com.sintonia.iptv.data.local.FavoriteEntity>,
         val history: List<com.sintonia.iptv.data.local.WatchHistoryEntity>
     )

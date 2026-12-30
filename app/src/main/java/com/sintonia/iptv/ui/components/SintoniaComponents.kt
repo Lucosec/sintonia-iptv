@@ -3,9 +3,9 @@ package com.sintonia.iptv.ui.components
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
@@ -88,6 +88,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FocusableCard(
     onClick: () -> Unit,
@@ -95,13 +96,19 @@ fun FocusableCard(
     onFocused: (() -> Unit)? = null,
     shape: Shape = RoundedCornerShape(14.dp),
     containerColor: Color = SintoniaColors.SurfaceElevated,
+    /** Holding OK on the remote, or a long touch. */
+    onLongClick: (() -> Unit)? = null,
+    /** Off for cells that sit edge to edge, where growing would cover the neighbours. */
+    zoomOnFocus: Boolean = true,
     content: @Composable BoxScope.() -> Unit
 ) {
     val isTv = LocalIsTv.current
     val lowPerf = LocalLowPerfDevice.current
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val scale = if (lowPerf) {
+    val scale = if (!zoomOnFocus) {
+        1f
+    } else if (lowPerf) {
         if (isFocused) 1.015f else 1f
     } else {
         animateFloatAsState(
@@ -137,7 +144,20 @@ fun FocusableCard(
             )
             .onFocusChanged { if (it.isFocused) onFocused?.invoke() }
             .rememberTvFocus()
-            .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
+            .then(
+                if (onLongClick == null) {
+                    Modifier.clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
+                } else {
+                    Modifier
+                        .dpadPress(onClick, onLongClick)
+                        .combinedClickable(
+                            interactionSource = interactionSource,
+                            indication = null,
+                            onClick = onClick,
+                            onLongClick = onLongClick
+                        )
+                }
+            ),
         content = content
     )
 }
@@ -229,7 +249,7 @@ fun TvSecondaryButton(
                 )
                 Spacer(Modifier.width(7.dp))
             }
-            Text(label, style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
+            Text(label, style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

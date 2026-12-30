@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,6 +52,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -134,6 +136,7 @@ fun FocusableCard(
                 else Modifier
             )
             .onFocusChanged { if (it.isFocused) onFocused?.invoke() }
+            .rememberTvFocus()
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick),
         content = content
     )
@@ -162,6 +165,7 @@ fun TvPrimaryButton(
         color = bg,
         border = if (focused) BorderStroke(2.5.dp, SintoniaColors.Secondary) else null,
         modifier = modifier
+            .rememberTvFocus()
             .clickable(enabled = enabled, interactionSource = interactionSource, indication = null, onClick = onClick)
     ) {
         Row(
@@ -208,6 +212,7 @@ fun TvSecondaryButton(
             color = if (focused) Color.White else SintoniaColors.Border
         ),
         modifier = modifier
+            .rememberTvFocus()
             .clickable(enabled = enabled, interactionSource = interactionSource, indication = null, onClick = onClick)
     ) {
         Row(
@@ -256,6 +261,7 @@ fun TvToggleRow(
                 if (focused) Modifier.border(2.dp, Color.White, shape)
                 else Modifier
             )
+            .rememberTvFocus()
             .clickable(interactionSource = interactionSource, indication = null) {
                 onCheckedChange(!checked)
             }
@@ -394,6 +400,7 @@ fun PosterCard(
         modifier = modifier
             .width(width)
             .onFocusChanged { if (it.isFocused) onFocused?.invoke() }
+            .rememberTvFocus()
             .focusable(interactionSource = interactionSource)
             .then(
                 if (onLongClick != null) {
@@ -573,6 +580,7 @@ fun LandscapeMediaCard(
         modifier = modifier
             .width(width)
             .onFocusChanged { if (it.isFocused) onFocused?.invoke() }
+            .rememberTvFocus()
             .focusable(interactionSource = interactionSource)
             .then(
                 if (onLongClick != null) {
@@ -763,6 +771,7 @@ fun CategoryPill(
         color = bg,
         border = border,
         modifier = modifier
+            .rememberTvFocus()
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
     ) {
         Text(
@@ -956,6 +965,7 @@ fun SintoniaTextField(
             ),
             modifier = modifier
                 .focusRequester(wrapperFocusRequester)
+                .rememberTvFocus()
                 .onPreviewKeyEvent { keyEvent ->
                     if (enabled && keyEvent.type == KeyEventType.KeyUp &&
                         (keyEvent.key == Key.DirectionCenter || keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)
@@ -1115,3 +1125,19 @@ fun HistoryItemOptionsDialog(
         }
     }
 }
+
+/** Runs [action] when [key] changes, but not when the screen is merely shown again. */
+@Composable
+fun OnValueChanged(key: String, action: suspend () -> Unit) {
+    var applied by rememberSaveable { mutableStateOf(key) }
+    LaunchedEffect(key) {
+        if (key != applied) {
+            applied = key
+            action()
+        }
+    }
+}
+
+/** TV shows 5 posters per row, so two whole rows fit on a 960x540 dp screen. */
+fun vodGridCells(isTv: Boolean): GridCells =
+    if (isTv) GridCells.Fixed(5) else GridCells.Adaptive(minSize = 148.dp)

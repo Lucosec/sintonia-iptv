@@ -15,6 +15,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,6 +58,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -90,6 +92,7 @@ import com.sintonia.iptv.ui.components.MobileCategoryDropdown
 import com.sintonia.iptv.ui.components.SidebarCategoryItem
 import com.sintonia.iptv.ui.components.TvPrimaryButton
 import com.sintonia.iptv.ui.components.TvSecondaryButton
+import com.sintonia.iptv.ui.components.rememberTvFocus
 import com.sintonia.iptv.ui.theme.LocalIsTv
 import com.sintonia.iptv.ui.theme.SintoniaColors
 import kotlinx.coroutines.delay
@@ -379,7 +382,13 @@ fun EpgGridScreen(
 
                 Box(modifier = Modifier.fillMaxSize()) {
                     val trackWidth = mobileTrackWidth
+                    val rowState = rememberLazyListState()
+                    LaunchedEffect(rowState, state.channels) {
+                        snapshotFlow { rowState.firstVisibleItemIndex }
+                            .collect { viewModel.onFirstVisibleRow(it) }
+                    }
                     LazyColumn(
+                        state = rowState,
                         contentPadding = PaddingValues(bottom = 24.dp),
                         modifier = Modifier
                             .fillMaxSize()
@@ -561,6 +570,7 @@ private fun EpgWindowChannelRow(
                 .width(channelColWidth)
                 .fillMaxHeight()
                 .background(if (channelFocused) Color.White else SintoniaColors.Surface)
+                .rememberTvFocus()
                 .focusable(interactionSource = channelInteraction)
                 .clickable(interactionSource = channelInteraction, indication = null, onClick = onChannelClick)
                 .padding(horizontal = 8.dp)
@@ -699,6 +709,7 @@ private fun EpgProgramCell(
             .background(bg)
             .border(if (focused) 2.dp else 1.dp, borderColor, RoundedCornerShape(8.dp))
             .onFocusChanged { if (it.isFocused) onFocused() }
+            .rememberTvFocus()
             .focusable(interactionSource = interactionSource)
             .clickable(interactionSource = interactionSource, indication = null, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 4.dp)

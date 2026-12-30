@@ -364,16 +364,25 @@ fun PlayerScreen(
             }
         }
         player.addListener(listener)
+        // Leaving the app (Home button, another app, screen off) stops the sound and frees the decoder.
+        // Picture-in-picture only pauses the Activity, so it keeps playing.
+        val isLive = stream?.isLive == true
         var resumeOnStart = false
+        var stoppedInBackground = false
         val lifecycleObserver = androidx.lifecycle.LifecycleEventObserver { _, event ->
             when (event) {
                 androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
                     resumeOnStart = player.playWhenReady
+                    stoppedInBackground = true
                     player.pause()
+                    player.stop()
                 }
-                androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                androidx.lifecycle.Lifecycle.Event.ON_START -> if (stoppedInBackground) {
+                    stoppedInBackground = false
+                    // Live returns to the live edge instead of where it was left
+                    if (isLive) player.seekToDefaultPosition()
+                    player.prepare()
                     if (resumeOnStart) player.play()
-                    resumeOnStart = false
                 }
                 else -> Unit
             }

@@ -1,10 +1,12 @@
 package com.sintonia.iptv.ui.home
 
 import android.content.res.Configuration
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +41,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -304,6 +309,15 @@ fun HomeScreen(
         }
     }
 
+    // "Detalhes" must not start playback: the details of an episode are its series page
+    fun handleDetails(item: RecommendationItem) {
+        if (item.contentType == ContentType.EPISODE && item.parentSeriesId != 0L) {
+            onOpenSeriesDetail(item.parentSeriesId)
+        } else {
+            handleItemClick(item)
+        }
+    }
+
     fun handleDirectPlay(item: RecommendationItem) {
         when (item.contentType) {
             ContentType.LIVE -> onPlayLive(item.contentId)
@@ -325,6 +339,14 @@ fun HomeScreen(
         return
     }
 
+    // TV: first Back returns the cursor to the hero, the next one opens the sidebar
+    val heroPlayFocus = remember { FocusRequester() }
+    var rowsHaveFocus by remember { mutableStateOf(false) }
+    // A focused row card has already filled the hero, so its button is there to receive the cursor
+    BackHandler(enabled = isTv && rowsHaveFocus) {
+        runCatching { heroPlayFocus.requestFocus() }
+    }
+
     if (isTv) {
         // Apple TV+ fixed Hero at top + independently scrolling rows below (focused hero is ALWAYS visible)
         Column(
@@ -338,10 +360,12 @@ fun HomeScreen(
                 providerName = state.providerName,
                 lowPerf = lowPerf,
                 onPlay = ::handleDirectPlay,
-                onDetails = ::handleItemClick,
+                onDetails = ::handleDetails,
+                playFocusRequester = heroPlayFocus,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(275.dp)
+                    // Leaves room for one whole poster row below on a 540 dp tall screen
+                    .height(240.dp)
             )
             if (state.feed.rows.isEmpty()) {
                 Box(Modifier.fillMaxSize().padding(40.dp), contentAlignment = Alignment.Center) {
@@ -353,7 +377,10 @@ fun HomeScreen(
                 }
             } else {
                 LazyColumn(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .onFocusChanged { rowsHaveFocus = it.hasFocus }
+                        .focusGroup(),
                     contentPadding = PaddingValues(top = 6.dp, bottom = 36.dp),
                     verticalArrangement = Arrangement.spacedBy(20.dp)
                 ) {
@@ -391,7 +418,7 @@ fun HomeScreen(
                         isTv = false,
                         lowPerf = lowPerf,
                         onPlay = { handleDirectPlay(activeHero) },
-                        onDetails = { handleItemClick(activeHero) },
+                        onDetails = { handleDetails(activeHero) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(if (isPhoneLandscape) 192.dp else 310.dp)
@@ -444,6 +471,7 @@ private fun IsolatedTvHeroSection(
     lowPerf: Boolean,
     onPlay: (RecommendationItem) -> Unit,
     onDetails: (RecommendationItem) -> Unit,
+    playFocusRequester: FocusRequester,
     modifier: Modifier = Modifier
 ) {
     val focused by focusedHeroFlow.collectAsStateWithLifecycle()
@@ -465,6 +493,7 @@ private fun IsolatedTvHeroSection(
         lowPerf = lowPerf,
         onPlay = { onPlay(displayedHero) },
         onDetails = { onDetails(displayedHero) },
+        playModifier = Modifier.focusRequester(playFocusRequester),
         modifier = modifier
     )
 }
@@ -503,6 +532,7 @@ private fun HomeMediaRow(
                     )
                 } else {
                     PosterCard(
+                        width = if (isTv) 112.dp else 152.dp,
                         title = item.title,
                         subtitle = item.subtitle,
                         posterUrl = item.imageUrl,
@@ -526,7 +556,8 @@ private fun FullBleedHeroBanner(
     lowPerf: Boolean,
     onPlay: () -> Unit,
     onDetails: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    playModifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val bgUrl = item.backdropUrl.ifBlank { item.imageUrl }
@@ -626,7 +657,8 @@ private fun FullBleedHeroBanner(
                 TvPrimaryButton(
                     label = "Assistir agora",
                     icon = Icons.Rounded.PlayArrow,
-                    onClick = onPlay
+                    onClick = onPlay,
+                    modifier = playModifier
                 )
                 if (!item.isLive) {
                     TvSecondaryButton(

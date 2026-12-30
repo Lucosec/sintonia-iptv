@@ -3,9 +3,11 @@ package com.sintonia.iptv.ui.movies
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,7 +22,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -48,6 +49,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.focus.onFocusChanged
+import com.sintonia.iptv.ui.components.OnValueChanged
 import com.sintonia.iptv.ui.components.SintoniaTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -103,6 +107,7 @@ import com.sintonia.iptv.ui.components.SidebarCategoryItem
 import com.sintonia.iptv.ui.components.TvPrimaryButton
 import com.sintonia.iptv.ui.components.TvSecondaryButton
 import com.sintonia.iptv.ui.components.TvSelectableDialogRow
+import com.sintonia.iptv.ui.components.vodGridCells
 import com.sintonia.iptv.ui.theme.LocalIsTv
 import com.sintonia.iptv.ui.theme.SintoniaColors
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -197,7 +202,7 @@ class MoviesViewModel @Inject constructor(
                     )
                 }
                 // Silent refresh when movies are already visible so catalog sync NEVER flashes a spinner!
-                reloadFirstPage(showSpinnerIfEmpty = _uiState.value.movies.isEmpty())
+                reloadFirstPage(showSpinnerIfEmpty = _uiState.value.movies.isEmpty(), keepDepth = true)
             }
         }
     }
@@ -257,16 +262,18 @@ class MoviesViewModel @Inject constructor(
         }
     }
 
-    private fun reloadFirstPage(showSpinnerIfEmpty: Boolean) {
+    /** [keepDepth] reloads as many items as were already paged in, so the grid keeps its position. */
+    private fun reloadFirstPage(showSpinnerIfEmpty: Boolean, keepDepth: Boolean = false) {
         val pid = activeProviderId
         if (pid == null) {
             _uiState.update { it.copy(movies = emptyList(), isLoading = false, hasMore = false) }
             return
         }
         val st = _uiState.value
+        val pageLimit = if (keepDepth) maxOf(PAGE_SIZE, currentOffset) else PAGE_SIZE
         pageJob?.cancel()
         pageJob = viewModelScope.launch {
-            currentOffset = 0
+            if (!keepDepth) currentOffset = 0
             if (showSpinnerIfEmpty) {
                 _uiState.update { it.copy(isLoading = true, isLoadingMore = false) }
             }
@@ -293,7 +300,7 @@ class MoviesViewModel @Inject constructor(
                     categoryId = st.selectedCategoryId,
                     audioTag = st.audioFilter,
                     sortKey = st.sortOrder.name,
-                    limit = PAGE_SIZE,
+                    limit = pageLimit,
                     offset = 0
                 )
             }
@@ -302,7 +309,7 @@ class MoviesViewModel @Inject constructor(
             _uiState.update { cur ->
                 cur.copy(
                     movies = visible,
-                    hasMore = firstBatch.size == PAGE_SIZE,
+                    hasMore = firstBatch.size == pageLimit,
                     isLoading = false,
                     isLoadingMore = false
                 )
@@ -334,9 +341,14 @@ fun MoviesScreen(
     val showSidebar = isTv || isPhoneLandscape
     val gridState = rememberLazyGridState()
 
-    LaunchedEffect(state.selectedCategoryId, state.sortOrder, state.audioFilter) {
+    OnValueChanged("${state.selectedCategoryId}|${state.sortOrder}|${state.audioFilter}") {
         gridState.scrollToItem(0)
     }
+
+    // TV: first Back returns the cursor to the categories, the next one opens the sidebar
+    var contentHasFocus by remember { mutableStateOf(false) }
+    var categoryFocusRequest by remember { mutableIntStateOf(0) }
+    BackHandler(enabled = isTv && contentHasFocus) { categoryFocusRequest++ }
 
     val sidebarItems = remember(state.categories, state.categoryCounts, state.totalMovieCount, state.historyCount) {
         buildList {
@@ -366,7 +378,8 @@ fun MoviesScreen(
                 items = sidebarItems,
                 selectedId = state.selectedCategoryId,
                 onSelect = viewModel::selectCategory,
-                compact = isPhoneLandscape
+                compact = isPhoneLandscape,
+                focusSelectedRequest = categoryFocusRequest
             )
         }
 
@@ -374,6 +387,8 @@ fun MoviesScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
+                .onFocusChanged { contentHasFocus = it.hasFocus }
+                .focusGroup()
         ) {
             if (!showSidebar) {
                 MobileCategoryDropdown(
@@ -386,7 +401,7 @@ fun MoviesScreen(
 
             // Compact Sort & Audio Filter Bar
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = if (isTv) 14.dp else 6.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = if (isTv) 8.dp else 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(VodSortOrder.entries) { order ->
@@ -429,7 +444,7 @@ fun MoviesScreen(
                 }
                 LazyVerticalGrid(
                     state = gridState,
-                    columns = GridCells.Adaptive(minSize = 148.dp),
+                    columns = vodGridCells(isTv),
                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp)
